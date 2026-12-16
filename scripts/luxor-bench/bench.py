@@ -520,15 +520,22 @@ def cmd_dispatch(args: argparse.Namespace) -> None:
             if out.strip():
                 print(out.strip())
             if args.wait and args.lane == "runners":
-                time.sleep(5)
-                latest = gh_json(
-                    f"repos/{args.repo}/actions/workflows/{args.workflow}/runs?branch={args.ref}&per_page=1"
-                )
-                runs = latest.get("workflow_runs", [])
-                if runs:
-                    rid = runs[0]["id"]
+                rid = None
+                for line in out.splitlines():
+                    if "/actions/runs/" in line:
+                        rid = line.strip().split("/")[-1]
+                        break
+                if not rid:
+                    time.sleep(8)
+                    latest = gh_json(
+                        f"repos/{args.repo}/actions/workflows/{args.workflow}/runs?branch={args.ref}&per_page=1"
+                    )
+                    runs = latest.get("workflow_runs", [])
+                    if runs:
+                        rid = str(runs[0]["id"])
+                if rid:
                     print(f"  Watching GitHub Actions run {rid}...")
-                    subprocess.run(["gh", "run", "watch", str(rid), "--repo", args.repo, "--exit-status"], check=False)
+                    subprocess.run(["gh", "run", "watch", rid, "--repo", args.repo, "--exit-status"], check=False)
 
 
 def aggregate_group(label: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
