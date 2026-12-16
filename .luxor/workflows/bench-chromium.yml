@@ -1,0 +1,171 @@
+name: Bench / OpenBot Chromium (Luxor CI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: "Exact CopilotKit/OpenBot 40-char commit SHA to replay"
+        required: true
+        type: string
+        default: "db3c4f5759cd91a2c81ec53986f3372196db34a6"
+      cache_mode:
+        description: "warm keeps Docker/Bun caches on runner; cold removes them before pulling/installing"
+        required: true
+        type: choice
+        options:
+          - warm
+          - cold
+        default: warm
+      include_webkit_smoke:
+        description: "Run Shard 1 WebKit smoke step (matches OpenBot PR batches in Dusty's baseline)"
+        required: true
+        type: boolean
+        default: true
+      playwright_image:
+        description: "Pinned Playwright Docker image (matches Dusty's baseline PDF)"
+        required: true
+        type: string
+        default: "mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe"
+      run_label:
+        description: "Optional tag for grouping runs in reports (e.g. ci-cold-1, ci-warm-1)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  app-browser-chromium:
+    name: app (real browser, Chromium) (shard ${{ matrix.shard }} of 8)
+    # Luxor CI requires a concrete offering label (or ${{ vars.NAME }}).
+    # Swap to luxor-ubuntu-8c-32g (or add snapshot:) to test 32 GB RAM / prebaked Playwright image.
+    runs-on: luxor-ubuntu-large-8c-16g
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      PLAYWRIGHT_IMAGE: ${{ inputs.playwright_image }}
+      TEST_CONCURRENCY: "4"
+      TEST_TIMEOUT_MS: "15000"
+      TEST_SHARD: ${{ matrix.shard }}/8
+      BROWSER_ENGINE: chromium
+    steps:
+      - name: Checkout OpenBot commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CopilotKit/OpenBot
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+
+      - name: Cold cache reset
+        if: inputs.cache_mode == 'cold'
+        run: |
+          docker image rm -f "$PLAYWRIGHT_IMAGE" >/dev/null 2>&1 || true
+          rm -rf "${HOME}/.bun/install/cache" || true
+
+      - name: Prefetch Playwright image
+        run: |
+          if docker image inspect "$PLAYWRIGHT_IMAGE" >/dev/null 2>&1; then
+            echo "DOCKER_IMAGE_PREWARMED=true" >> "$GITHUB_ENV"
+          else
+            echo "DOCKER_IMAGE_PREWARMED=false" >> "$GITHUB_ENV"
+          fi
+          nohup bash scripts/pull-image.sh "$PLAYWRIGHT_IMAGE" </dev/null >/tmp/pull-image.log 2>&1 &
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: bun install
+        run: bun install --frozen-lockfile
+
+      - name: generate app config
+        run: bun run generate:app-config
+
+      - name: Write flaky tests quarantine
+        run: printf '{"tests":{}}\n' > "$RUNNER_TEMP/flaky-tests-quarantine.json"
+
+      - name: Run Chromium shard
+        run: |
+          mapfile -t files < <(bun scripts/browser-files.ts app-browser-webkit)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::scripts/browser-files.ts found no files for app-browser-webkit"; exit 1; }
+          TEST_WORKERS=$(( $(nproc) / 2 ))
+
+          pull_start=$(date +%s)
+          bash scripts/pull-image.sh "$PLAYWRIGHT_IMAGE"
+          pull_end=$(date +%s)
+          echo "PULL_WAIT_SECONDS=$((pull_end - pull_start))" >> "$GITHUB_ENV"
+
+          (
+            peak=0
+            while true; do
+              used=$(awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {printf "%d", (t-a)/1024}' /proc/meminfo)
+              if [ "$used" -gt "$peak" ]; then
+                peak="$used"
+                echo "$peak" > /tmp/mem_peak_mib
+              fi
+              sleep 1
+            done
+          ) &
+          MEM_MON_PID=$!
+          trap 'kill "$MEM_MON_PID" 2>/dev/null || true' EXIT
+
+          bun scripts/flaky-tests.ts run -- \
+          docker run --rm --pull=never --ipc=host \
+            --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" --workdir "$GITHUB_WORKSPACE" \
+            --volume "$(command -v bun):/usr/local/bin/bun:ro" \
+            --env OPENBOT_APP_BROWSER=1 --env OPENBOT_APP_ENGINES="$BROWSER_ENGINE" \
+            "$PLAYWRIGHT_IMAGE" \
+            bun test --parallel="$TEST_WORKERS" --max-concurrency="$TEST_CONCURRENCY" --timeout="$TEST_TIMEOUT_MS" --retry=1 --shard="$TEST_SHARD" --timings="scripts/browser-timings/$BROWSER_ENGINE.json" --update-timings "${files[@]}"
+
+      - name: Upload browser timings
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          CI_STEP: diagnostic
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-timings-${{ env.BROWSER_ENGINE }}-${{ matrix.shard }}
+          path: scripts/browser-timings/${{ env.BROWSER_ENGINE }}.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: WebKit smoke
+        if: (inputs.include_webkit_smoke == true || inputs.include_webkit_smoke == 'true') && matrix.shard == 1
+        run: |
+          bash scripts/pull-image.sh "$PLAYWRIGHT_IMAGE"
+          bun scripts/flaky-tests.ts run -- \
+          docker run --rm --pull=never --ipc=host \
+            --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" --workdir "$GITHUB_WORKSPACE" \
+            --volume "$(command -v bun):/usr/local/bin/bun:ro" \
+            --env OPENBOT_APP_BROWSER=1 --env OPENBOT_APP_ENGINES=webkit \
+            "$PLAYWRIGHT_IMAGE" \
+            bun test --timeout="$TEST_TIMEOUT_MS" --retry=1 app/tests/long-turn-reopen.test.tsx
+          bun scripts/flaky-tests.ts run -- \
+          docker run --rm --pull=never --ipc=host \
+            --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" --workdir "$GITHUB_WORKSPACE" \
+            --volume "$(command -v bun):/usr/local/bin/bun:ro" \
+            --env OPENBOT_APP_BROWSER=1 --env OPENBOT_APP_ENGINES=webkit \
+            "$PLAYWRIGHT_IMAGE" \
+            bun test --timeout="$TEST_TIMEOUT_MS" --retry=1 app/tests/connect-your-ai.test.tsx -t "copies with one press"
+
+      - name: Print benchmark telemetry
+        if: always()
+        env:
+          INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+          INPUT_CACHE_MODE: ${{ inputs.cache_mode }}
+          INPUT_WEBKIT_SMOKE: ${{ inputs.include_webkit_smoke }}
+          INPUT_RUN_LABEL: ${{ inputs.run_label }}
+          SHARD_NUM: ${{ matrix.shard }}
+        run: |
+          mem_total_mib=$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo)
+          mem_peak_mib=$(cat /tmp/mem_peak_mib 2>/dev/null || echo 0)
+          cpu_model=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo | tr -d '"')
+          printf 'LUXOR_BENCH_META={"lane":"luxor-ci","runner":"luxor-ubuntu-large-8c-16g","shard":%s,"target_sha":"%s","cache_mode":"%s","webkit_smoke":%s,"run_label":"%s","cpus":%s,"cpu_model":"%s","mem_total_mib":%s,"mem_peak_used_mib":%s,"docker_prewarmed":%s,"pull_wait_s":%s}\n' \
+            "$SHARD_NUM" "$INPUT_TARGET_SHA" "$INPUT_CACHE_MODE" "$INPUT_WEBKIT_SMOKE" "$INPUT_RUN_LABEL" \
+            "$(nproc)" "$cpu_model" "$mem_total_mib" "$mem_peak_mib" "${DOCKER_IMAGE_PREWARMED:-false}" "${PULL_WAIT_SECONDS:-0}"
