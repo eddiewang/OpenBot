@@ -205,14 +205,21 @@ def summarize_gha_jobs(
 
     telemetry_rows: list[dict[str, Any]] = []
     if fetch_telemetry and shards:
+        run_id = run_meta.get("id")
         for j in shards:
             jid = j.get("id")
-            if not jid:
+            if not (jid and run_id):
                 continue
             try:
-                log_txt = run_cmd(["gh", "api", f"repos/{repo}/actions/jobs/{jid}/logs"], check=False)
+                log_txt = run_cmd(
+                    ["gh", "run", "view", str(run_id), "--repo", repo, "--log", "--job", str(jid)],
+                    check=False,
+                )
                 for m in re.finditer(r"LUXOR_BENCH_META=(\{[^\n\r]+\})", log_txt):
-                    telemetry_rows.append(json.loads(m.group(1)))
+                    try:
+                        telemetry_rows.append(json.loads(m.group(1)))
+                    except json.JSONDecodeError:
+                        continue
             except Exception:
                 pass
 
